@@ -2,22 +2,19 @@
 """
 Train a 2D CNN (U-Net style) to predict full facies cross-sections from synthetic wells.
 
-Input dataset: produced by run_05_buildxsdata.py
-    ./data_xs/xs_train.npz
-    ./data_xs/xs_test.npz
+Input dataset: produced by UPDATED run_05_buildxsdata.py
+    ./data_xs/xs_base_train.npz
+    ./data_xs/xs_base_test.npz
 
-Each .npz contains:
-    X: [N, C, nz, H] float32
-    y: [N, nz, H]    int64 (facies IDs, with -1 as ignore/NA)
-    n_classes: int32 (max valid facies ID + 1, excluding NA)
+Each base .npz contains:
+    X_base: [N, 2, nz, H] float32  (z_norm, x_norm)
+    y:      [N, nz, H]    int16    (train labels {0..3}, -1 ignore)
+    n_classes: 4
+    ignore_index: -1
 
-The network:
-    - U-Net style fully-convolutional network
-    - keeps same (nz, H) resolution
-    - outputs [N, n_classes, nz, H]
-    - trained with per-cell cross-entropy
-      * ignore_index = -1 (NA / outside grid and wells)
-      * wells are masked from the loss/metrics (between-well accuracy)
+This script injects wells ON THE FLY per sample:
+    X = [z_norm, x_norm, well_mask, obs_onehot(4 channels)]
+    => in_channels = 2 + 1 + 4 = 7
 """
 
 import os
@@ -25,31 +22,12 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 from torch import nn
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import DataLoader
+
+from pyess.datasets_xs_2d import load_xs_base_npz, XsWellsOnTheFlyDataset
+from pyess.wells_2d import WellSpec2D
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-
-
-# ---------------- Dataset wrappers ---------------- #
-
-class CrossSectionDataset(Dataset):
-    def __init__(self, X: np.ndarray, y: np.ndarray):
-        """
-        X: [N, C, nz, H], float32
-        y: [N, nz, H],    int64 (facies IDs, -1 = ignore)
-        """
-        assert X.ndim == 4, f"X should be [N,C,nz,H], got {X.shape}"
-        assert y.ndim == 3, f"y should be [N,nz,H], got {y.shape}"
-        assert X.shape[0] == y.shape[0], "X and y must have same N"
-
-        self.X = torch.from_numpy(X.astype(np.float32))
-        self.y = torch.from_numpy(y.astype(np.int64))
-
-    def __len__(self):
-        return self.X.shape[0]
-
-    def __getitem__(self, idx):
-        return self.X[idx], self.y[idx]
 
 
 # ---------------- U-Net style model ---------------- #
@@ -73,25 +51,24 @@ class UNetSegNet(nn.Module):
     """
     2D U-Net for segmentation with pooling only in the horizontal direction.
 
-    Input  : [N, C_in, nz, H]
-    Output : [N, n_classes, nz, H]
+    Input  : [B, C_in, nz, H]
+    Output : [B, n_classes, nz, H]
     """
-
     def __init__(self, in_channels: int, n_classes: int, base_channels: int = 32):
         super().__init__()
 
         # Encoder
-        self.enc1 = ConvBlock(in_channels, base_channels)          # -> [B, 32, nz, H]
-        self.pool1 = nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))  # halve H
+        self.enc1 = ConvBlock(in_channels, base_channels)
+        self.pool1 = nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))
 
-        self.enc2 = ConvBlock(base_channels, base_channels * 2)    # -> [B, 64, nz, H/2]
+        self.enc2 = ConvBlock(base_channels, base_channels * 2)
         self.pool2 = nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))
 
-        self.enc3 = ConvBlock(base_channels * 2, base_channels * 4)  # -> [B, 128, nz, H/4]
+        self.enc3 = ConvBlock(base_channels * 2, base_channels * 4)
         self.pool3 = nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))
 
         # Bottleneck
-        self.bottleneck = ConvBlock(base_channels * 4, base_channels * 8)  # [B, 256, nz, H/8]
+        self.bottleneck = ConvBlock(base_channels * 4, base_channels * 8)
 
         # Decoder
         self.up3 = nn.ConvTranspose2d(
@@ -113,30 +90,29 @@ class UNetSegNet(nn.Module):
 
     def forward(self, x):
         # Encoder
-        e1 = self.enc1(x)          # [B, 32, nz, H]
-        p1 = self.pool1(e1)        # [B, 32, nz, H/2]
+        e1 = self.enc1(x)
+        p1 = self.pool1(e1)
 
-        e2 = self.enc2(p1)         # [B, 64, nz, H/2]
-        p2 = self.pool2(e2)        # [B, 64, nz, H/4]
+        e2 = self.enc2(p1)
+        p2 = self.pool2(e2)
 
-        e3 = self.enc3(p2)         # [B, 128, nz, H/4]
-        p3 = self.pool3(e3)        # [B, 128, nz, H/8]
+        e3 = self.enc3(p2)
+        p3 = self.pool3(e3)
 
         # Bottleneck
-        b = self.bottleneck(p3)    # [B, 256, nz, H/8]
+        b = self.bottleneck(p3)
 
         # Decoder
-        u3 = self.up3(b)           # [B, 128, nz, H/4]
-        # concatenate with e3 along channels
-        d3 = self.dec3(torch.cat([u3, e3], dim=1))  # [B, 128, nz, H/4]
+        u3 = self.up3(b)
+        d3 = self.dec3(torch.cat([u3, e3], dim=1))
 
-        u2 = self.up2(d3)          # [B, 64, nz, H/2]
-        d2 = self.dec2(torch.cat([u2, e2], dim=1))  # [B, 64, nz, H/2]
+        u2 = self.up2(d3)
+        d2 = self.dec2(torch.cat([u2, e2], dim=1))
 
-        u1 = self.up1(d2)          # [B, 32, nz, H]
-        d1 = self.dec1(torch.cat([u1, e1], dim=1))  # [B, 32, nz, H]
+        u1 = self.up1(d2)
+        d1 = self.dec1(torch.cat([u1, e1], dim=1))
 
-        out = self.out_conv(d1)    # [B, n_classes, nz, H]
+        out = self.out_conv(d1)
         return out
 
 
@@ -144,14 +120,50 @@ class UNetSegNet(nn.Module):
 
 @dataclass
 class TrainConfig:
-    batch_size: int = 4   # smaller batch, model is bigger now
+    batch_size: int = 4
     n_epochs: int = 30
     lr: float = 1e-3
     weight_decay: float = 1e-5
-    num_workers: int = 0  # set >0 if you want dataloader workers
+    num_workers: int = 0  # keep 0 on Windows for deterministic RNG behavior
+    seed: int = 1234
 
 
-def train_one_epoch(model, loader, optimizer, criterion, device):
+def set_seed(seed: int) -> None:
+    seed = int(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def compute_class_weights(y_train: np.ndarray, n_classes: int, ignore_index: int) -> np.ndarray:
+    """
+    Compute inverse-frequency weights over classes 0..n_classes-1 using y_train (base labels).
+    """
+    valid = y_train[y_train != ignore_index].ravel()
+    if valid.size == 0:
+        raise ValueError("No valid labels found in y_train to compute class weights.")
+
+    counts = np.bincount(valid.astype(np.int64), minlength=n_classes).astype(np.float64)
+    freq = counts / counts.sum()
+
+    print("Class frequencies (train label -> fraction):")
+    for cid, f in enumerate(freq):
+        print(f"  {cid}: {f:.4f}")
+
+    eps = 1e-6
+    raw_weights = 1.0 / (freq + eps)
+    raw_weights[freq == 0] = 0.0
+    weights = raw_weights / raw_weights.mean()
+
+    print("Class weights used in loss (train label -> weight):")
+    for cid, w in enumerate(weights):
+        print(f"  {cid}: {w:.3f}")
+
+    return weights.astype(np.float32)
+
+
+def train_one_epoch(model, loader, optimizer, criterion, device, ignore_index: int):
     model.train()
     running_loss = 0.0
     running_correct = 0
@@ -161,27 +173,25 @@ def train_one_epoch(model, loader, optimizer, criterion, device):
         Xb = Xb.to(device)  # [B,C,nz,H]
         yb = yb.to(device)  # [B,nz,H]
 
-        # channel index 2 is well_mask from buildxsdata (z, x, well_mask, obs_facies)
-        well_mask = (Xb[:, 2] > 0.5)                # [B,nz,H], bool
-        valid_mask = (yb != -1) & (~well_mask)      # only between-well, non-NA cells
+        # Channel 2 is well_mask by construction: [z_norm, x_norm, well_mask, obs_onehot...]
+        well_mask = (Xb[:, 2] > 0.5)                 # [B,nz,H]
+        valid_mask = (yb != ignore_index) & (~well_mask)
         num_valid = valid_mask.sum().item()
         if num_valid == 0:
             continue
 
-        # For the loss, mark wells & NA as ignore_index (-1)
         yb_for_loss = yb.clone()
-        yb_for_loss[~valid_mask] = -1
+        yb_for_loss[~valid_mask] = ignore_index
 
         optimizer.zero_grad()
-        logits = model(Xb)  # [B, C, nz, H]
-
+        logits = model(Xb)  # [B,n_classes,nz,H]
         loss = criterion(logits, yb_for_loss)
         loss.backward()
         optimizer.step()
 
         running_loss += loss.item() * num_valid
 
-        preds = logits.argmax(dim=1)  # [B, nz, H]
+        preds = logits.argmax(dim=1)  # [B,nz,H]
         correct = ((preds == yb) & valid_mask).sum().item()
         running_correct += correct
         running_total += num_valid
@@ -189,13 +199,11 @@ def train_one_epoch(model, loader, optimizer, criterion, device):
     if running_total == 0:
         return float("nan"), float("nan")
 
-    avg_loss = running_loss / running_total
-    acc = running_correct / running_total
-    return avg_loss, acc
+    return running_loss / running_total, running_correct / running_total
 
 
 @torch.no_grad()
-def evaluate(model, loader, criterion, device):
+def evaluate(model, loader, criterion, device, ignore_index: int):
     model.eval()
     running_loss = 0.0
     running_correct = 0
@@ -206,13 +214,13 @@ def evaluate(model, loader, criterion, device):
         yb = yb.to(device)
 
         well_mask = (Xb[:, 2] > 0.5)
-        valid_mask = (yb != -1) & (~well_mask)
+        valid_mask = (yb != ignore_index) & (~well_mask)
         num_valid = valid_mask.sum().item()
         if num_valid == 0:
             continue
 
         yb_for_loss = yb.clone()
-        yb_for_loss[~valid_mask] = -1
+        yb_for_loss[~valid_mask] = ignore_index
 
         logits = model(Xb)
         loss = criterion(logits, yb_for_loss)
@@ -227,57 +235,50 @@ def evaluate(model, loader, criterion, device):
     if running_total == 0:
         return float("nan"), float("nan")
 
-    avg_loss = running_loss / running_total
-    acc = running_correct / running_total
-    return avg_loss, acc
+    return running_loss / running_total, running_correct / running_total
 
 
 def main():
+    cfg = TrainConfig()
+    set_seed(cfg.seed)
+
     data_root = os.path.join(HERE, "..", "data_xs")
-    train_path = os.path.join(data_root, "xs_train.npz")
-    test_path = os.path.join(data_root, "xs_test.npz")
+    train_path = os.path.join(data_root, "xs_base_train.npz")
+    test_path = os.path.join(data_root, "xs_base_test.npz")
 
     if not os.path.exists(train_path) or not os.path.exists(test_path):
         raise RuntimeError(
-            "xs_train.npz or xs_test.npz not found. "
-            "Make sure you've run run_05_buildxsdata.py."
+            "xs_base_train.npz or xs_base_test.npz not found. "
+            "Make sure you've run the UPDATED run_05_buildxsdata.py."
         )
 
-    train_npz = np.load(train_path)
-    test_npz = np.load(test_path)
+    base_train = load_xs_base_npz(train_path)
+    base_test = load_xs_base_npz(test_path)
 
-    X_train, y_train = train_npz["X"], train_npz["y"]
-    X_test, y_test = test_npz["X"], test_npz["y"]
-    n_classes_train = int(train_npz["n_classes"])
-    n_classes_test = int(test_npz["n_classes"])
-    n_classes = max(n_classes_train, n_classes_test)
+    n_classes = int(base_train.n_classes)
+    ignore_index = int(base_train.ignore_index)
+    assert n_classes == int(base_test.n_classes), "Train/test n_classes mismatch."
+    assert ignore_index == int(base_test.ignore_index), "Train/test ignore_index mismatch."
 
-    print(f"Train X: {X_train.shape}, y: {y_train.shape}, n_classes: {n_classes_train}")
-    print(f"Test  X: {X_test.shape},  y: {y_test.shape},  n_classes: {n_classes_test}")
-    print(f"Using n_classes = {n_classes}")
+    print(f"Base train X_base: {base_train.X_base.shape}, y: {base_train.y.shape}, n_classes={n_classes}")
+    print(f"Base test  X_base: {base_test.X_base.shape},  y: {base_test.y.shape},  n_classes={n_classes}")
 
-    in_channels = X_train.shape[1]
+    # Well sampling settings (you can tweak margin/jitter later)
+    well_spec = WellSpec2D(
+        well_counts=(6, 8, 10, 12),
+        margin=0,
+        jitter=0,
+    )
 
-    # ---------- compute class weights from training facies ---------- #
-    valid = y_train[y_train >= 0].ravel()
-    counts = np.bincount(valid, minlength=n_classes)
-    freq = counts / counts.sum()
-    print("Class frequencies (train, facies ID -> fraction):")
-    for cid, f in enumerate(freq):
-        print(f"  {cid}: {f:.4f}")
-    eps = 1e-6
-    raw_weights = 1.0 / (freq + eps)
-    raw_weights[freq == 0] = 0.0
-    class_weights = raw_weights / raw_weights.mean()
-    print("Class weights used in loss (facies ID -> weight):")
-    for cid, w in enumerate(class_weights):
-        print(f"  {cid}: {w:.3f}")
+    train_ds = XsWellsOnTheFlyDataset(base_train, well_spec=well_spec, seed=cfg.seed)
+    test_ds = XsWellsOnTheFlyDataset(base_test, well_spec=well_spec, seed=cfg.seed + 1)
 
-    # Datasets & loaders
-    train_ds = CrossSectionDataset(X_train, y_train)
-    test_ds = CrossSectionDataset(X_test, y_test)
+    in_channels = train_ds.in_channels  # 2 + 1 + 4 = 7 with one-hot obs
+    print(f"Training with in_channels={in_channels} (coords + well_mask + obs_onehot), n_classes={n_classes}")
 
-    cfg = TrainConfig()
+    # Compute class weights from BASE labels (not from well-injected X)
+    class_weights = compute_class_weights(base_train.y, n_classes=n_classes, ignore_index=ignore_index)
+
     train_loader = DataLoader(
         train_ds,
         batch_size=cfg.batch_size,
@@ -300,9 +301,9 @@ def main():
         model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
     )
 
-    class_weights_t = torch.from_numpy(class_weights.astype(np.float32)).to(device)
+    class_weights_t = torch.from_numpy(class_weights).to(device)
     criterion = nn.CrossEntropyLoss(
-        ignore_index=-1,
+        ignore_index=ignore_index,
         weight=class_weights_t,
     )
 
@@ -313,9 +314,11 @@ def main():
 
     for epoch in range(1, cfg.n_epochs + 1):
         train_loss, train_acc = train_one_epoch(
-            model, train_loader, optimizer, criterion, device
+            model, train_loader, optimizer, criterion, device, ignore_index=ignore_index
         )
-        test_loss, test_acc = evaluate(model, test_loader, criterion, device)
+        test_loss, test_acc = evaluate(
+            model, test_loader, criterion, device, ignore_index=ignore_index
+        )
 
         print(
             f"Epoch {epoch:03d} "
@@ -330,6 +333,11 @@ def main():
                     "model_state_dict": model.state_dict(),
                     "in_channels": in_channels,
                     "n_classes": n_classes,
+                    "ignore_index": ignore_index,
+                    "well_counts": list(well_spec.well_counts),
+                    "well_margin": well_spec.margin,
+                    "well_jitter": well_spec.jitter,
+                    "seed": cfg.seed,
                 },
                 model_path,
             )

@@ -1,16 +1,18 @@
 #!/usr/bin/env python
 """
-Make qualitative plots of CNN (U-Net) predictions for cross-sections:
- - wells-only input
- - ground-truth facies
- - predicted facies (most likely class)
+Qualitative plots for 2D U-Net predictions under different well counts.
 
 Assumes:
-  - Dataset built by run_05_buildxsdata.py:
-      ./data_xs/xs_train.npz, xs_train_meta.json
-      ./data_xs/xs_test.npz,  xs_test_meta.json
-  - Model trained & saved by run_06_traincnna.py (U-Net):
+  - Base (wells-free) datasets from updated run_05_buildxsdata.py:
+      ./data_xs/xs_base_train.npz, xs_base_train_meta.json
+      ./data_xs/xs_base_test.npz,  xs_base_test_meta.json
+  - Model checkpoint from updated run_06_traincnna.py:
       ./models/cnn_from_wells.pt
+
+For a selected cross-section, plots a grid for n_wells in {6,8,10,12}:
+  col 1: wells-only (observations)
+  col 2: ground truth
+  col 3: prediction
 """
 
 import os
@@ -19,6 +21,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 import torch
 from torch import nn
+
+from pyess.wells_2d import make_well_channels_from_base
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -44,25 +48,24 @@ class UNetSegNet(nn.Module):
     """
     2D U-Net for segmentation with pooling only in the horizontal direction.
 
-    Input  : [N, C_in, nz, H]
-    Output : [N, n_classes, nz, H]
+    Input  : [B, C_in, nz, H]
+    Output : [B, n_classes, nz, H]
     """
-
     def __init__(self, in_channels: int, n_classes: int, base_channels: int = 32):
         super().__init__()
 
         # Encoder
-        self.enc1 = ConvBlock(in_channels, base_channels)          # [B, 32, nz, H]
-        self.pool1 = nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))  # halve H
+        self.enc1 = ConvBlock(in_channels, base_channels)
+        self.pool1 = nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))
 
-        self.enc2 = ConvBlock(base_channels, base_channels * 2)    # [B, 64, nz, H/2]
+        self.enc2 = ConvBlock(base_channels, base_channels * 2)
         self.pool2 = nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))
 
-        self.enc3 = ConvBlock(base_channels * 2, base_channels * 4)  # [B, 128, nz, H/4]
+        self.enc3 = ConvBlock(base_channels * 2, base_channels * 4)
         self.pool3 = nn.MaxPool2d(kernel_size=(1, 2), stride=(1, 2))
 
         # Bottleneck
-        self.bottleneck = ConvBlock(base_channels * 4, base_channels * 8)  # [B, 256, nz, H/8]
+        self.bottleneck = ConvBlock(base_channels * 4, base_channels * 8)
 
         # Decoder
         self.up3 = nn.ConvTranspose2d(
@@ -83,76 +86,57 @@ class UNetSegNet(nn.Module):
         self.out_conv = nn.Conv2d(base_channels, n_classes, kernel_size=1)
 
     def forward(self, x):
-        # Encoder
-        e1 = self.enc1(x)          # [B, 32, nz, H]
-        p1 = self.pool1(e1)        # [B, 32, nz, H/2]
+        e1 = self.enc1(x)
+        p1 = self.pool1(e1)
 
-        e2 = self.enc2(p1)         # [B, 64, nz, H/2]
-        p2 = self.pool2(e2)        # [B, 64, nz, H/4]
+        e2 = self.enc2(p1)
+        p2 = self.pool2(e2)
 
-        e3 = self.enc3(p2)         # [B, 128, nz, H/4]
-        p3 = self.pool3(e3)        # [B, 128, nz, H/8]
+        e3 = self.enc3(p2)
+        p3 = self.pool3(e3)
 
-        # Bottleneck
-        b = self.bottleneck(p3)    # [B, 256, nz, H/8]
+        b = self.bottleneck(p3)
 
-        # Decoder
-        u3 = self.up3(b)           # [B, 128, nz, H/4]
-        d3 = self.dec3(torch.cat([u3, e3], dim=1))  # [B, 128, nz, H/4]
+        u3 = self.up3(b)
+        d3 = self.dec3(torch.cat([u3, e3], dim=1))
 
-        u2 = self.up2(d3)          # [B, 64, nz, H/2]
-        d2 = self.dec2(torch.cat([u2, e2], dim=1))  # [B, 64, nz, H/2]
+        u2 = self.up2(d3)
+        d2 = self.dec2(torch.cat([u2, e2], dim=1))
 
-        u1 = self.up1(d2)          # [B, 32, nz, H]
-        d1 = self.dec1(torch.cat([u1, e1], dim=1))  # [B, 32, nz, H]
+        u1 = self.up1(d2)
+        d1 = self.dec1(torch.cat([u1, e1], dim=1))
 
-        out = self.out_conv(d1)    # [B, n_classes, nz, H]
-        return out
+        return self.out_conv(d1)
 
 
-# ---- Dataset & plotting helpers ---- #
+# ---- I/O helpers ---- #
 
-def load_dataset_and_meta(split: str = "test"):
+def load_base_dataset_and_meta(split: str):
     """
     split: "train" or "test"
     Returns:
-      X: [N,C,nz,H]
-      y: [N,nz,H]
-      meta: dict loaded from JSON
+      X_base: [N,2,nz,H]
+      y:      [N,nz,H]
+      meta: dict
     """
     data_root = os.path.join(HERE, "..", "data_xs")
-    npz_path = os.path.join(data_root, f"xs_{split}.npz")
-    meta_path = os.path.join(data_root, f"xs_{split}_meta.json")
+    npz_path = os.path.join(data_root, f"xs_base_{split}.npz")
+    meta_path = os.path.join(data_root, f"xs_base_{split}_meta.json")
 
     if not os.path.exists(npz_path) or not os.path.exists(meta_path):
         raise RuntimeError(f"Missing {npz_path} or {meta_path}")
 
-    data = np.load(npz_path)
-    X = data["X"]
-    y = data["y"]
+    d = np.load(npz_path)
+    X_base = d["X_base"].astype(np.float32, copy=False)
+    y = d["y"].astype(np.int16, copy=False)
 
     with open(meta_path, "r", encoding="utf-8") as f:
         meta = json.load(f)
 
-    return X, y, meta, npz_path, meta_path
-
-
-def load_model(model_path: str, in_channels: int, n_classes: int, device):
-    # FutureWarning you saw is just about pickle safety; fine for your own models.
-    ckpt = torch.load(model_path, map_location=device)
-    # If you saved these in the checkpoint, you could read from ckpt;
-    # here we'll use the args passed in.
-    model = UNetSegNet(in_channels=in_channels, n_classes=n_classes).to(device)
-    model.load_state_dict(ckpt["model_state_dict"])
-    model.eval()
-    return model
+    return X_base, y, meta
 
 
 def find_example_index(meta: dict, volume_file: str, orientation_preference: str = "x"):
-    """
-    Find index of first section for given volume_file, preferring a given orientation.
-    Returns index (int) or None.
-    """
     sections = meta["sections"]
     idx_candidate = None
     for i, sec in enumerate(sections):
@@ -164,154 +148,187 @@ def find_example_index(meta: dict, volume_file: str, orientation_preference: str
     return idx_candidate
 
 
-def plot_prediction_triplet(
-    X: np.ndarray,
+def load_model(model_path: str, device):
+    ckpt = torch.load(model_path, map_location=device)
+
+    # Prefer checkpoint metadata (we saved these in updated training script)
+    in_channels = int(ckpt.get("in_channels", 7))
+    n_classes = int(ckpt.get("n_classes", 4))
+    ignore_index = int(ckpt.get("ignore_index", -1))
+
+    model = UNetSegNet(in_channels=in_channels, n_classes=n_classes).to(device)
+    model.load_state_dict(ckpt["model_state_dict"])
+    model.eval()
+
+    return model, in_channels, n_classes, ignore_index
+
+
+def wells_display_from_onehot(X: np.ndarray, n_classes: int):
+    """
+    X: [C,nz,H] where:
+      ch2 = well_mask
+      ch3:ch3+n_classes = obs_onehot
+    Returns display array [nz,H] with NaN outside observed wells.
+    """
+    well_mask = X[2] > 0.5  # [nz,H]
+    obs = X[3:3 + n_classes]  # [n_classes,nz,H]
+    obs_sum = obs.sum(axis=0)  # [nz,H]
+
+    display = np.full(well_mask.shape, np.nan, dtype=np.float32)
+
+    # Where there's an actual observation (onehot sum > 0), show the observed class id
+    has_obs = well_mask & (obs_sum > 0.5)
+    if np.any(has_obs):
+        obs_id = obs.argmax(axis=0).astype(np.float32)
+        display[has_obs] = obs_id[has_obs]
+
+    return display
+
+
+@torch.no_grad()
+def predict_one(model, X: np.ndarray, device) -> np.ndarray:
+    """
+    X: [C,nz,H] float32
+    returns pred: [nz,H] int64
+    """
+    Xt = torch.from_numpy(X[None, :, :, :]).to(device)  # [1,C,nz,H]
+    logits = model(Xt)                                   # [1,n_classes,nz,H]
+    pred = logits.argmax(dim=1).cpu().numpy()[0]         # [nz,H]
+    return pred
+
+
+def plot_wellcount_grid(
+    X_base: np.ndarray,
     y: np.ndarray,
-    meta: dict,
-    idx: int,
-    preds: np.ndarray,
+    sec_meta: dict,
+    model,
+    device,
+    n_classes: int,
+    ignore_index: int,
+    *,
     dataset_label: str,
+    n_wells_list=(6, 8, 10, 12),
+    rng_seed: int = 1234,
 ):
     """
-    Make a 3-panel plot:
-      - wells-only input (obs facies at wells)
-      - ground-truth facies
-      - predicted facies (most likely class)
-    X      : [N,C,nz,H]
-    y      : [N,nz,H]
-    preds  : [N,nz,H] predicted classes
-    idx    : sample index
+    For one cross-section (X_base[2,nz,H], y[nz,H]), plot rows = well counts, cols = (wells, truth, pred).
     """
-    Xi = X[idx]          # [C,nz,H]
-    yi = y[idx]          # [nz,H]
-    pi = preds[idx]      # [nz,H]
-    sec = meta["sections"][idx]
+    rng = np.random.default_rng(rng_seed)
 
-    # Channels: [0]=z, [1]=x, [2]=well_mask, [3]=obs_facies
-    well_mask = Xi[2]
-    obs_facies = Xi[3]
+    nz, H = y.shape
 
-    nz, H = yi.shape
+    # Prepare truth display
+    gt = y.astype(np.float32)
+    gt[gt == ignore_index] = np.nan
 
-    # Wells-only display (same idea as in buildxsdata)
-    wells_display = np.full((nz, H), np.nan, dtype=np.float32)
-    valid_wells = (well_mask > 0.5) & (obs_facies >= 0)
-    wells_display[valid_wells] = obs_facies[valid_wells]
-
-    # Ground truth: mask out NA cells (-1)
-    gt_display = yi.astype(float)
-    gt_display[gt_display < 0] = np.nan
-
-    # Prediction: mask out where ground truth is NA, if you want
-    pred_display = pi.astype(float)
-    pred_display[yi < 0] = np.nan
-
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4), sharey=True)
-
-    cmap = plt.get_cmap("tab20")
+    cmap = plt.get_cmap("tab10")
     cmap.set_bad(color="white")
 
-    # Panel 1: input wells
-    ax = axes[0]
-    ax.imshow(
-        np.ma.masked_invalid(wells_display),
-        origin="lower",
-        aspect="auto",
-        cmap=cmap,
+    fig, axes = plt.subplots(
+        nrows=len(n_wells_list),
+        ncols=3,
+        figsize=(16, 3.4 * len(n_wells_list)),
+        sharex=True,
+        sharey=True,
     )
-    ax.set_title("Input wells (obs facies only)")
-    ax.set_xlabel("Horizontal index")
-    ax.set_ylabel("Vertical index (z)")
 
-    # Panel 2: ground truth
-    ax = axes[1]
-    ax.imshow(
-        np.ma.masked_invalid(gt_display),
-        origin="lower",
-        aspect="auto",
-        cmap=cmap,
-    )
-    ax.set_title("Ground-truth facies")
-    ax.set_xlabel("Horizontal index")
+    if len(n_wells_list) == 1:
+        axes = np.array([axes])
 
-    # Panel 3: prediction
-    ax = axes[2]
-    im2 = ax.imshow(
-        np.ma.masked_invalid(pred_display),
-        origin="lower",
-        aspect="auto",
-        cmap=cmap,
-    )
-    ax.set_title("CNN prediction (argmax)")
-    ax.set_xlabel("Horizontal index")
+    for r, n_wells in enumerate(n_wells_list):
+        # Build X with wells+obs onehot for this scenario
+        X, well_cols = make_well_channels_from_base(
+            X_base,
+            y,
+            rng,
+            n_wells=int(n_wells),
+            n_classes=n_classes,
+            ignore_index=ignore_index,
+            margin=0,
+            jitter=0,
+        )
 
+        pred = predict_one(model, X, device=device).astype(np.float32)
+        pred[y == ignore_index] = np.nan
+
+        wells_disp = wells_display_from_onehot(X, n_classes=n_classes)
+
+        ax0, ax1, ax2 = axes[r, 0], axes[r, 1], axes[r, 2]
+
+        ax0.imshow(np.ma.masked_invalid(wells_disp), origin="lower", aspect="auto", cmap=cmap, vmin=0, vmax=n_classes - 1)
+        ax0.set_title(f"Wells-only (n={n_wells})")
+
+        ax1.imshow(np.ma.masked_invalid(gt), origin="lower", aspect="auto", cmap=cmap, vmin=0, vmax=n_classes - 1)
+        ax1.set_title("Ground truth")
+
+        ax2.imshow(np.ma.masked_invalid(pred), origin="lower", aspect="auto", cmap=cmap, vmin=0, vmax=n_classes - 1)
+        ax2.set_title("Prediction")
+
+        ax0.set_ylabel("z index")
+
+    for c, label in enumerate(["Wells", "Truth", "Pred"]):
+        axes[-1, c].set_xlabel("section axis index")
+
+    ng_val = sec_meta.get("ng_pct", sec_meta.get("ng"))
+    isbx_val = sec_meta.get("isbx")
     title = (
-        f"{dataset_label} example: {sec['volume_file']} | "
-        f"orientation={sec['orientation']} | index={sec['index']} | "
-        f"n_wells={sec['n_wells']}"
+        f"{dataset_label}: {sec_meta['volume_file']} | orientation={sec_meta['orientation']} | index={sec_meta['index']} | "
+        f"ng_pct={ng_val} isbx={isbx_val} | combo={sec_meta.get('combo_id')}"
     )
+
     fig.suptitle(title)
-
-    # One colorbar for the whole figure (facies codes)
-    # cbar = fig.colorbar(im2, ax=axes.ravel().tolist(), shrink=0.8)
-    # cbar.set_label("Facies code")
-
-    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    plt.tight_layout(rect=[0, 0, 1, 0.97])
     plt.show()
 
 
 def main():
-    # ---- Load data ----
-    X_test, y_test, meta_test, npz_test, meta_path_test = load_dataset_and_meta("test")
-    in_channels = X_test.shape[1]
-    n_classes = int(np.load(npz_test)["n_classes"])
-
-    # ---- Load model ----
-    model_path = os.path.join(HERE, "..", "models", "cnn_from_wells.pt")
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Device: {device}")
-    model = load_model(model_path, in_channels=in_channels, n_classes=n_classes, device=device)
 
-    # ---- Make predictions on the test set ----
-    X_test_torch = torch.from_numpy(X_test.astype(np.float32)).to(device)
-    with torch.no_grad():
-        logits = model(X_test_torch)           # [N,C,nz,H]
-        preds = logits.argmax(dim=1).cpu().numpy()  # [N,nz,H]
+    model_path = os.path.join(HERE, "..", "models", "cnn_from_wells.pt")
+    model, in_channels, n_classes, ignore_index = load_model(model_path, device=device)
+    print(f"Loaded model: in_channels={in_channels}, n_classes={n_classes}, ignore_index={ignore_index}")
 
-    # ---- Example: plot test volume_041.npz ----
+    # ---- TEST example ----
+    Xb_test, y_test, meta_test = load_base_dataset_and_meta("test")
     idx = find_example_index(meta_test, volume_file="volume_041.npz", orientation_preference="x")
     if idx is None:
-        print("Could not find volume_041.npz in test meta; plotting idx=0 instead.")
+        print("Could not find volume_041.npz in test meta; using idx=0.")
         idx = 0
 
-    plot_prediction_triplet(
-        X_test,
-        y_test,
-        meta_test,
-        idx=idx,
-        preds=preds,
+    sec_meta = meta_test["sections"][idx]
+    plot_wellcount_grid(
+        X_base=Xb_test[idx],
+        y=y_test[idx].astype(np.int16),
+        sec_meta=sec_meta,
+        model=model,
+        device=device,
+        n_classes=n_classes,
+        ignore_index=ignore_index,
         dataset_label="TEST",
+        n_wells_list=(6, 8, 10, 12),
+        rng_seed=1001,
     )
 
-    # Train example too:
-    X_train, y_train, meta_train, npz_train, meta_path_train = load_dataset_and_meta("train")
-    X_train_torch = torch.from_numpy(X_train.astype(np.float32)).to(device)
-    with torch.no_grad():
-        logits_train = model(X_train_torch)
-        preds_train = logits_train.argmax(dim=1).cpu().numpy()
-
+    # ---- TRAIN example ----
+    Xb_train, y_train, meta_train = load_base_dataset_and_meta("train")
     idx_tr = find_example_index(meta_train, volume_file="volume_010.npz", orientation_preference="x")
     if idx_tr is None:
-        print("Could not find volume_010.npz in train meta; plotting idx=0 instead.")
+        print("Could not find volume_010.npz in train meta; using idx=0.")
         idx_tr = 0
 
-    plot_prediction_triplet(
-        X_train,
-        y_train,
-        meta_train,
-        idx=idx_tr,
-        preds=preds_train,
+    sec_meta_tr = meta_train["sections"][idx_tr]
+    plot_wellcount_grid(
+        X_base=Xb_train[idx_tr],
+        y=y_train[idx_tr].astype(np.int16),
+        sec_meta=sec_meta_tr,
+        model=model,
+        device=device,
+        n_classes=n_classes,
+        ignore_index=ignore_index,
         dataset_label="TRAIN",
+        n_wells_list=(6, 8, 10, 12),
+        rng_seed=2002,
     )
 
 
